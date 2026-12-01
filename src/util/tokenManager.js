@@ -50,13 +50,10 @@ class TokenManager {
       return null;
     }
     const tokenEndpoint = customEndpoint ?? (await getTokenEndpoint(fhirBaseUrl));
-    console.debug(`using tokenEndpoint ${tokenEndpoint}`);
     // generate the signed JWT first
     const jwt = await generateJWT(clientId, tokenEndpoint);
-    console.debug(`constructed JWT ${jwt}`);
     // get the bearer token
     const rawToken = await getAccessToken(tokenEndpoint, jwt.toString(), customScopes);
-    console.debug(`got token: ${rawToken.access_token}`);
     const tokenState = {
       bearerToken: formatBearerToken(rawToken.access_token),
       // expires_in is time until expiration in seconds, Date.now() is in milliseconds
