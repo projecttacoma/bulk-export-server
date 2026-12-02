@@ -14,8 +14,13 @@ const SUBMITTER_IDENTIFIER = {
   value: 'https://github.com/projecttacoma/bulk-export-server'
 };
 
-// Submit a completed export, then start status tracking on the same receiver.
-async function performBulkSubmit(bulkSubmitEndpoint, bulkExportId) {
+/**
+ * Invoke the $bulk-submit operation to submit the given bulk export content to the given endpoint.
+ * @param {string} bulkSubmitEndpoint Base URL for the FHIR server to invoke $bulk-submit on
+ * @param {string} bulkExportId Identifier for the bulk export to submit
+ * @return response object from the $bulk-submit call
+ */
+const performBulkSubmit = async (bulkSubmitEndpoint, bulkExportId) => {
   const receiverBaseUrl = bulkSubmitEndpoint.replace(/\/+$/, ''); // remove trailing slash, if any
   const client = new FHIRClient(receiverBaseUrl);
   const submission = {
@@ -43,7 +48,7 @@ async function performBulkSubmit(bulkSubmitEndpoint, bulkExportId) {
     await performBulkSubmitStatus(submission, client);
   }
   return response;
-}
+};
 
 const identityParameters = ({ submitter, submissionId }) => [
   { name: 'submitter', valueIdentifier: submitter },
@@ -55,7 +60,7 @@ const constructParameters = submission => ({
   parameter: [
     {
       name: 'manifestUrl',
-      valueUrl: process.env.BULK_BASE_URL + '/bulkstatus/' + submission.bulkExportId
+      valueUrl: `${process.env.BULK_BASE_URL}/bulkstatus/${submission.bulkExportId}`
     },
     {
       name: 'submissionStatus',
@@ -66,8 +71,8 @@ const constructParameters = submission => ({
   ]
 });
 
-// Request an async status report and save the polling URL before enqueueing the first poll.
-async function performBulkSubmitStatus(submission, client) {
+// Invoke the $bulk-submit-status operation to start a tracking loop for the completed $bulk-submit
+const performBulkSubmitStatus = async (submission, client) => {
   const { _id, receiverBaseUrl } = submission;
   try {
     const response = await client.post(
@@ -89,9 +94,13 @@ async function performBulkSubmitStatus(submission, client) {
   } catch (e) {
     await recordFailure(_id, 'status-kickoff-failed', e);
   }
-}
+};
 
-async function pollBulkSubmitStatus(trackingId) {
+/**
+ * GET the polling URL associated with the given bulk-submission, and handle its response.
+ * @param {string} trackingId Persistent identifier for the bulk-submission
+ */
+const pollBulkSubmitStatus = async trackingId => {
   const submission = await BULK_SUBMIT_STATUS_COLLECTION.findOne({ _id: trackingId, phase: 'polling' });
   if (!submission) return;
 
@@ -102,45 +111,52 @@ async function pollBulkSubmitStatus(trackingId) {
     });
 
     if (response.status === 202) {
-      // Still processing
-      const retryAfter = response.headers?.['retry-after'];
-      const nextPollAt = pollAgainAt(retryAfter);
-
-      const xProgressHeader = response.headers?.['x-progress'];
-      const partialManifest = response.data;
-
-      const statusUpdateState = { nextPollAt };
-      let fetchedResults = null;
-      if (partialManifest) {
-        statusUpdateState['partialManifest'] = partialManifest;
-        fetchedResults = await fetchBulkSubmitResponse(receiverBaseUrl, partialManifest);
-      }
-
-      if (xProgressHeader) {
-        statusUpdateState['progress'] = xProgressHeader;
-      }
-
-      await updateSubmission(trackingId, statusUpdateState, fetchedResults);
-      await enqueueBulkSubmitStatus(trackingId, nextPollAt);
+      await handleBulkSubmitStatusStillProcessing(trackingId, response, receiverBaseUrl);
     } else if (response.status === 200) {
-      // All processing complete
-      const manifest = response.data;
-      const fetchedResults = await fetchBulkSubmitResponse(receiverBaseUrl, manifest);
-      await updateSubmission(
-        trackingId,
-        { phase: 'completed', manifest, expires: response.headers?.expires, nextPollAt: null },
-        fetchedResults
-      );
+      await handleBulkSubmitStatusProcessingComplete(trackingId, response, receiverBaseUrl);
     } else {
+      // TODO: record this in the DB
       throw new Error('Unexpected HTTP ' + response.status + ' from the status endpoint.');
     }
   } catch (error) {
     await recordFailure(trackingId, 'poll-failed', error);
   }
-}
+};
+
+const handleBulkSubmitStatusStillProcessing = async (trackingId, response, receiverBaseUrl) => {
+  const retryAfter = response.headers?.['retry-after'];
+  const nextPollAt = pollAgainAt(retryAfter);
+
+  const xProgressHeader = response.headers?.['x-progress'];
+  const partialManifest = response.data;
+
+  const statusUpdateState = { nextPollAt };
+  let fetchedResults = null;
+  if (partialManifest) {
+    statusUpdateState['partialManifest'] = partialManifest;
+    fetchedResults = await fetchBulkSubmitResponse(receiverBaseUrl, partialManifest);
+  }
+
+  if (xProgressHeader) {
+    statusUpdateState['progress'] = xProgressHeader;
+  }
+
+  await updateSubmission(trackingId, statusUpdateState, fetchedResults);
+  await enqueueBulkSubmitStatus(trackingId, nextPollAt);
+};
+
+const handleBulkSubmitStatusProcessingComplete = async (trackingId, response, receiverBaseUrl) => {
+  const manifest = response.data;
+  const fetchedResults = await fetchBulkSubmitResponse(receiverBaseUrl, manifest);
+  await updateSubmission(
+    trackingId,
+    { phase: 'completed', manifest, expires: response.headers?.expires, nextPollAt: null },
+    fetchedResults
+  );
+};
 
 // download one manifest's output and outcome files
-async function fetchBulkSubmitResponse(baseURL, manifest) {
+const fetchBulkSubmitResponse = async (baseURL, manifest) => {
   const client = manifest.requiresAccessToken ? new FHIRClient(baseURL) : axios;
   const headers = { Accept: manifest.outputFormat ?? 'application/fhir+ndjson' };
   const download = async file => {
@@ -161,10 +177,10 @@ async function fetchBulkSubmitResponse(baseURL, manifest) {
   // manifestType, transactionTime, outputOrganizedBy, outputOrganizedByDetail, deleted, link
 
   return { manifest, outputs, outcomes };
-}
+};
 
 // Append each manifest and its files so later polls preserve earlier results.
-function updateSubmission(_id, changes, batch) {
+const updateSubmission = (_id, changes, batch) => {
   return BULK_SUBMIT_STATUS_COLLECTION.updateOne(
     { _id },
     {
@@ -172,18 +188,18 @@ function updateSubmission(_id, changes, batch) {
       ...(batch && { $push: { resultBatches: batch } })
     }
   );
-}
+};
 
-function recordFailure(trackingId, phase, error) {
+const recordFailure = (trackingId, phase, error) => {
   const response = error.cause?.response ?? error.response;
   return updateSubmission(trackingId, {
     phase,
     nextPollAt: null,
     error: response ? { status: response.status, outcome: response.data } : { message: error.message }
   });
-}
+};
 
-function pollAgainAt(retryAfter) {
+const pollAgainAt = retryAfter => {
   // TODO: exponential backoff?
   const now = Date.now();
 
@@ -204,6 +220,6 @@ function pollAgainAt(retryAfter) {
     return new Date(now + 5000);
   }
   return new Date(retryAt);
-}
+};
 
 module.exports = { performBulkSubmit, pollBulkSubmitStatus };
