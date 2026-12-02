@@ -8,7 +8,6 @@ function paramPresent(parameters, param) {
   return value !== undefined && value !== null && value !== '';
 }
 
-// Accept bulkSubmitStatusEndpoint, but currently do nothing with it
 const EXPORT_RECOGNIZED_PARAMS = [
   '_outputFormat',
   '_type',
@@ -16,8 +15,7 @@ const EXPORT_RECOGNIZED_PARAMS = [
   'patient',
   '_elements',
   'organizeOutputBy',
-  'bulkSubmitEndpoint',
-  'bulkSubmitStatusEndpoint'
+  'bulkSubmitEndpoint'
 ];
 
 const COLLECT_DATA_RECOGNIZED_PARAMS = [
