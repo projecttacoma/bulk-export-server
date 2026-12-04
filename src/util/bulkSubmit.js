@@ -33,10 +33,19 @@ const performBulkSubmit = async (bulkSubmitEndpoint, bulkExportId) => {
   };
   await BULK_SUBMIT_STATUS_COLLECTION.insertOne(submission);
 
-  const client = new DBLoggingFHIRClient(submission._id, dataConsumerBaseUrl);
+  const client = new FHIRClient(dataConsumerBaseUrl);
   let response;
   try {
-    response = await client.post(dataConsumerBaseUrl + '/$bulk-submit', constructParameters(submission));
+    response = await performAndRecordRequest(
+      submission._id,
+      {
+        method: 'POST',
+        url: dataConsumerBaseUrl + '/$bulk-submit',
+        headers: { 'Content-Type': 'application/fhir+json' },
+        data: constructParameters(submission)
+      },
+      client
+    );
   } catch (error) {
     await updateWithError(submission._id, error);
     throw error;
@@ -75,13 +84,21 @@ const constructParameters = submission => ({
 const performBulkSubmitStatus = async (submission, client) => {
   const { _id, dataConsumerBaseUrl } = submission;
   try {
-    const response = await client.post(
-      dataConsumerBaseUrl + '/$bulk-submit-status',
+    const response = await performAndRecordRequest(
+      _id,
       {
-        resourceType: 'Parameters',
-        parameter: identityParameters(submission)
+        method: 'POST',
+        url: dataConsumerBaseUrl + '/$bulk-submit-status',
+        headers: {
+          'Content-Type': 'application/fhir+json',
+          Prefer: 'respond-async'
+        },
+        data: {
+          resourceType: 'Parameters',
+          parameter: identityParameters(submission)
+        }
       },
-      { headers: { Prefer: 'respond-async' } }
+      client
     );
     if (response.status !== 202 || !response.headers?.['content-location']) {
       throw new Error('Expected HTTP 202 and a Content-Location URL.');
@@ -89,8 +106,7 @@ const performBulkSubmitStatus = async (submission, client) => {
 
     const pollingUrl = response.headers['content-location'];
     await updateSubmission(_id, { phase: 'polling', pollingUrl, nextPollAt: new Date() });
-
-    await enqueueBulkSubmitStatus(_id);
+    await enqueueBulkSubmitStatus(_id); // elsewhere in the file, use queueNextStatusPoll which wraps enqueueBulkSubmitStatus with time logic
   } catch (e) {
     await updateWithError(_id, e);
   }
@@ -106,59 +122,84 @@ const pollBulkSubmitStatus = async _id => {
 
   try {
     const { dataConsumerBaseUrl, pollingUrl } = submission;
-    const client = new DBLoggingFHIRClient(_id, dataConsumerBaseUrl);
-    const response = await client.get(pollingUrl, {
-      headers: { Accept: 'application/json' }
-    });
+    const client = new FHIRClient(dataConsumerBaseUrl);
+
+    let response;
+    try {
+      response = await performAndRecordRequest(
+        _id,
+        {
+          method: 'GET',
+          url: pollingUrl,
+          headers: { Accept: 'application/json' }
+        },
+        client
+      );
+    } catch (error) {
+      // if this was a 429 error, just re-enqueue another poll
+      const response = error.cause?.response ?? error.response; // try to extract a response from the AxiosError
+      if (response?.status === 429) {
+        // error 429 = too many requests
+        await queueNextStatusPoll(_id, response.headers?.['retry-after']);
+        return; // continue the loop
+      }
+
+      // anything else, re-throw the error to handle it below
+      throw error;
+    }
 
     if (response.status === 202) {
       // still In-Progress
       // https://hl7.org/fhir/uv/bulkdata/4.0.0-202609-ballot/en/submit.html#response---in-progress-status
       const partialManifest = response.data;
       if (partialManifest) {
-        await fetchBulkSubmitResponse(client, partialManifest);
+        await fetchBulkSubmitResponse(_id, client, partialManifest);
       }
 
-      const retryAfter = response.headers?.['retry-after'];
-      const nextPollAt = pollAgainAt(retryAfter);
       // the request was already logged so just enqueue the next poll
-      await enqueueBulkSubmitStatus(_id, nextPollAt);
-
+      await queueNextStatusPoll(_id, response.headers?.['retry-after']);
     } else if (response.status === 200) {
       // processing complete
       // https://hl7.org/fhir/uv/bulkdata/4.0.0-202609-ballot/en/submit.html#response---complete-status
       const manifest = response.data;
-      await fetchBulkSubmitResponse(client, manifest);
-      await updateSubmission(_id, { phase: 'completed', nextPollAt: null } );
+      await fetchBulkSubmitResponse(_id, client, manifest);
+      await updateSubmission(_id, { phase: 'completed', nextPollAt: null });
     } else {
       throw new Error('Unexpected HTTP ' + response.status + ' from the status endpoint.');
     }
   } catch (error) {
-    // TODO 1 : error 429 = too many requests.
-
-    // TODO 2: the inferno bulk data test kit will return a 500 error if polled between the 2 "User Action Required" steps of the sequence.
+    // TODO: the inferno bulk data test kit will return a 500 error if polled between the 2 "User Action Required" steps of the sequence.
     // this prevents fetching the final manifest in the end step.
-    // theoretically this should stop processing, but for testing purposes, comment the "updateWithError" line and uncomment the "enqueueBulkSubmitStatus" line
+    // theoretically this could stop processing, but for testing purposes, comment the "updateWithError" line and uncomment the "enqueueBulkSubmitStatus" line
     await updateWithError(_id, error);
     // await enqueueBulkSubmitStatus(_id, Date.now() + 5000); // wait 5 seconds and try again
   }
 };
 
 // download one manifest's output and outcome files
-const fetchBulkSubmitResponse = async (fhirClient, manifest) => {
-  const client = manifest.requiresAccessToken ? fhirClient : axios; // TODO: integrate the non-token branch into DBLoggingFHIRClient
+const fetchBulkSubmitResponse = async (_id, fhirClient, manifest) => {
+  const client = manifest.requiresAccessToken ? fhirClient : axios;
   const headers = { Accept: manifest.outputFormat ?? 'application/fhir+ndjson' };
   const download = async file => {
     // NOTE: the client may be a FHIRClient configured for a specific baseURL, where the file URL is somewhere else.
     // In a production application, this should be limited to only the same origin, or a preconfigured list of known good origins per baseURL.
-    const { data } = await client.get(file.url, { headers });
+    const { data } = await performAndRecordRequest(
+      _id,
+      {
+        method: 'GET',
+        url: file.url,
+        headers
+      },
+      client
+    );
     return { ...file, data };
   };
 
-  // For now, just download the files, these requests will be stored in the DB via the logging fhirclient.
+  // For now, just download the files, these requests will be stored in the DB via performAndRecordRequest.
   await Promise.all((manifest.output ?? []).map(download));
   // optional manifest.output fields not currently used:
   // type, continuesInFile, count, fileSize, manifestUrl
+
   await Promise.all((manifest.outcome ?? []).map(download));
   // other manifest.outcome fields not currently used:
   // manifestUrl(required), count, fileSize, countSeverity{code, count}
@@ -167,8 +208,9 @@ const fetchBulkSubmitResponse = async (fhirClient, manifest) => {
   // manifestType, transactionTime, outputOrganizedBy, outputOrganizedByDetail, deleted, link
 };
 
-const updateSubmission = (_id, changes) => {
-  return BULK_SUBMIT_STATUS_COLLECTION.updateOne(
+// update the submission in the DB with the given field changes
+const updateSubmission = async (_id, changes) => {
+  await BULK_SUBMIT_STATUS_COLLECTION.updateOne(
     { _id },
     {
       $set: { ...changes, updatedAt: new Date() }
@@ -176,16 +218,19 @@ const updateSubmission = (_id, changes) => {
   );
 };
 
+// update the submission in the DB based on the given error
 const updateWithError = async (_id, e) => {
-  await updateSubmission(_id, { phase: 'error', error: sanitizedError(e), nextPollAt: null } );
-}
+  await updateSubmission(_id, { phase: 'error', error: sanitizedError(e), nextPollAt: null });
+};
+
+const MIN_POLL_DELAY = 5_000; // never retry faster than 5s
 
 const pollAgainAt = retryAfter => {
-  // TODO: exponential backoff?
   const now = Date.now();
 
   if (retryAfter == null) {
-    return new Date(now + 5000);
+    // TODO: implement exponential backoff, by looking at the poll history for a given URL
+    return new Date(now + MIN_POLL_DELAY);
   }
 
   let retryAt;
@@ -197,58 +242,58 @@ const pollAgainAt = retryAfter => {
     retryAt = Date.parse(retryAfter);
   }
 
-  if (!Number.isFinite(retryAt) || retryAt < now) {
-    return new Date(now + 5000);
+  if (!Number.isFinite(retryAt) || retryAt < now + MIN_POLL_DELAY) {
+    return new Date(now + MIN_POLL_DELAY);
   }
   return new Date(retryAt);
 };
 
-const sanitizedResponse = (response) => {
-  if (!response) return null;
+const queueNextStatusPoll = async (_id, retryAfterHeader) => {
+  const nextPollAt = pollAgainAt(retryAfterHeader);
+  await enqueueBulkSubmitStatus(_id, nextPollAt);
+  await updateSubmission(_id, { nextPollAt });
+};
+
+const sanitizedResponse = response => {
+  if (!response) return undefined;
   // keep only the relevant fields. putting in a raw Response can cause serialization errors
   return { status: response.status, headers: response.headers, data: response.data };
-}
+};
 
-const sanitizedError = (e) => {
-  if (!e) return null;
+const sanitizedError = e => {
+  if (!e) return undefined;
   // keep only the relevant fields. putting in a raw Error can cause serialization errors
   return { message: e.message };
-}
+};
 
-class DBLoggingFHIRClient extends FHIRClient {
-  _id;
-  constructor(_id, baseUrl, logger = console) {
-    super(baseUrl, logger);
-    this._id = _id;
+const performAndRecordRequest = async (_id, config, client) => {
+  const requestedAt = Date.now();
+  try {
+    const response = await client.request(config);
+    await storeExchange(_id, requestedAt, config, response, null);
+    return response;
+  } catch (error) {
+    const response = error.cause?.response ?? error.response; // try to extract a response from the AxiosError
+    await storeExchange(_id, requestedAt, config, response, error);
+    throw error;
   }
-  async request(config, retried = false) {
-    const requestedAt = Date.now();
-    try {
-      const response = await super.request(config, retried);
-      await this.insert(requestedAt, config, response, null);
-      return response;
-    } catch (error) {
-      const response = error.cause?.response ?? error.response; // try to extract a response from the AxiosError
-      await this.insert(requestedAt, config, response, error);
-      throw error;
-    }
-  }
+};
 
-  async insert(requestedAt, request, response, error) {
-    await BULK_SUBMIT_STATUS_COLLECTION.updateOne(
-      { _id: this._id },
-      {
-        $push: {
-          requests: { 
-            requestedAt,
-            short: `${request.method} ${request.url}`,
-            request, 
-            response: sanitizedResponse(response), 
-            error: sanitizedError(error) }
+const storeExchange = async (_id, requestedAt, request, response, error) => {
+  await BULK_SUBMIT_STATUS_COLLECTION.updateOne(
+    { _id },
+    {
+      $push: {
+        requests: {
+          requestedAt,
+          short: `${request.method} ${request.url}`, // just for convenience
+          request,
+          response: sanitizedResponse(response),
+          error: sanitizedError(error)
         }
       }
-    );
-  }
-}
+    }
+  );
+};
 
 module.exports = { performBulkSubmit, pollBulkSubmitStatus };
