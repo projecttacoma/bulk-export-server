@@ -168,9 +168,10 @@ const pollBulkSubmitStatus = async _id => {
       throw new Error('Unexpected HTTP ' + response.status + ' from the status endpoint.');
     }
   } catch (error) {
-    // TODO: the inferno bulk data test kit will return a 500 error if polled between the 2 "User Action Required" steps of the sequence.
+    // the inferno bulk data test kit will return a 500 error if polled between the 2 "User Action Required" steps of the sequence.
     // this prevents fetching the final manifest in the end step.
-    // theoretically this could stop processing, but for testing purposes, comment the "updateWithError" line and uncomment the "enqueueBulkSubmitStatus" line
+    // for inferno testing purposes, you may want to comment the "updateWithError" line and uncomment the "enqueueBulkSubmitStatus" line
+    // TODO: should we do something different on 400/500 errors in general?
     await updateWithError(_id, error);
     // await enqueueBulkSubmitStatus(_id, Date.now() + 5000); // wait 5 seconds and try again
   }
