@@ -19,6 +19,7 @@ const start = async () => {
     for (let i = 0; i < process.env.EXPORT_WORKERS; i++) {
       childProcess.fork('./src/server/exportWorker.js');
     }
+    childProcess.fork('./src/server/bulkSubmitStatusWorker.js');
   } catch (err) {
     server.log.error(err);
     process.exit(1);
