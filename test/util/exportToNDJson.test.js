@@ -115,9 +115,7 @@ describe('check export logic', () => {
           ]
         },
         headers: {
-          'Content-Type': 'application/fhir+json',
-          accept: 'application/fhir+json',
-          'content-type': 'application/fhir+json'
+          'Content-Type': 'application/fhir+json'
         }
       });
       expect(fs.existsSync(expectedFileName)).toBe(true);
