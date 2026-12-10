@@ -1,13 +1,12 @@
 const fs = require('fs');
-const mongoUtil = require('../util/mongo');
 const axios = require('axios');
 const path = require('path');
+const env = require('dotenv');
+env.config();
 
 async function main() {
-  await mongoUtil.client.connect();
-  console.log('Connected successfully to server');
-
   const patientsDir = path.resolve(process.argv[2]);
+  console.log(`Uploading patients from directory ${patientsDir} to ${process.env.BULK_BASE_URL}`);
 
   const patientRegEx = new RegExp('Patient/[^/]*');
   // store uploaded patientIds to be added as members to FHIR Group (across all patients uploaded so far)
@@ -25,41 +24,40 @@ async function main() {
       ),
         { headers: { 'Content-Type': 'application/json+fhir' } };
     });
+  console.log('Uploaded practitioner and hospital info.');
 
   const patientFiles = directoryFiles.filter(
     file =>
       !file.startsWith('practitioner') &&
       !file.startsWith('hospital') &&
       !file.startsWith('group') &&
-      !file.startsWith('.DS')
+      !file.startsWith('.DS') &&
+      file.endsWith('.json')
   );
 
-  const promises = [];
+  console.log(`Found ${patientFiles.length} patient files.`);
 
-  for (const file of patientFiles) {
-    console.log(file);
+  const padSize = patientFiles.length.toString().length;
+  for (let fileIndex = 0; fileIndex < patientFiles.length; fileIndex++) {
+    const file = patientFiles[fileIndex];
+
+    console.log(`${(fileIndex + 1).toString().padStart(padSize, ' ')}/${patientFiles.length} ${file}`);
     const fileContents = JSON.parse(fs.readFileSync(path.join(patientsDir, file)), 'utf8');
 
-    const results = axios.post(`${process.env.BULK_BASE_URL}/`, fileContents, {
+    const results = await axios.post(`${process.env.BULK_BASE_URL}/`, fileContents, {
       headers: { 'Content-Type': 'application/json+fhir' }
     });
 
-    promises.push(results);
-  }
-
-  const allResults = await Promise.all(promises);
-  const allData = allResults.map(result => result.data);
-  const patientIds = allData.map(data => {
-    const location = data.entry.find(e => e.response.location.startsWith('/Patient'));
+    const location = results.data.entry.find(e => e.response.location.startsWith('/Patient'));
     if (patientRegEx.test(location?.response.location)) {
-      return location.response.location.replace('/Patient/', '');
+      allPatientIds.push(location.response.location.replace('/Patient/', ''));
     }
-  });
-  allPatientIds.push(...patientIds);
+  }
   return 'Patient upload finished';
 }
 
 main()
   .then(console.log)
-  .catch(console.error)
-  .finally(async () => await mongoUtil.client.close());
+  .catch(err => {
+    console.log(`ERROR UPLOADING PATIENTS: ${err.message.toString()}`);
+  });
