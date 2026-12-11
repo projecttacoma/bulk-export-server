@@ -162,7 +162,7 @@ Endpoint: `POST [fhir base]/bulkstatus/[client id]/kickoff-import`
 
 #### Bulk Submit Kickoff
 
-All of the `$export` endpoints also support acting as a kickoff mechanism for a `$bulk-submit` operation. The user can pass in a `bulkSubmitEndpoint` parameter which specifies the location of the server endpoint for `$bulk-submit` (i.e. `{FHIR base url}/$bulk-submit`). The presence of this parameter indicates that a `$bulk-submit` operation should be kicked off. The user may also include the `bulkSubmitStatusEndpoint` parameter specifying the `$bulk-submit-status` operation endpoint. See https://hackmd.io/@argonaut/rJoqHZrPle#Relationship-to-Bulk-Export for more information.
+All of the `$export` endpoints also support acting as a kickoff mechanism for a `$bulk-submit` operation, with this server as the Data Provider. The user can pass in a `bulkSubmitEndpoint` parameter which specifies the target Data Consumer FHIR server base URL. If this parameter is present, once the export is complete a Bulk Submit operation will be kicked off at `{bulkSubmitEndpoint}/$bulk-submit`. When the Data Consumer returns `200 OK`, this server starts the Bulk Submit Status polling flow at `{bulkSubmitEndpoint}/$bulk-submit-status`, with results stored in the database. See https://hl7.org/fhir/uv/bulkdata/4.0.0-202609-ballot/en/submit.html#bulk-submit-status-request-flow for more information.
 
 #### Measure Collect Data
 

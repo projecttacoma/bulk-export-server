@@ -58,7 +58,7 @@ const buildSearchParamList = resourceType => {
  * @param {Array} patientIds Array of patient ids for patients relevant to this export (undefined if all patients)
  * @param {Array} elements Array of elements parameters that indicate how to omit any unlisted, non-mandatory elements
  * @param {boolean} byPatient boolean flag from job that signals whether resulting files should be grouped by patient (versus by type)
- * @param {string} bulkSubmitEndpoint endpoint to which finished export files should be submitted
+ * @param {string} bulkSubmitEndpoint FHIR server base URL to which finished export files should be submitted
  */
 const exportToNDJson = async jobOptions => {
   const {
